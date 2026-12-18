@@ -6,17 +6,52 @@ on:
       - 'v*'
   workflow_dispatch:
 
+concurrency:
+  group: deploy-website-production
+  cancel-in-progress: false
+
 jobs:
-  build-and-deploy:
+  check-tag:
     runs-on: ubuntu-latest
-    env:
-      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+    outputs:
+      newest: ${{ steps.check.outputs.newest }}
+    steps:
+      # A tag older than the newest release (a late sync of an old local tag)
+      # must never redeploy old code. A manual run deploys the selected branch.
+      - name: Check the tag is the newest release
+        id: check
+        env:
+          G_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            echo "newest=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          NEWEST=$(git ls-remote --tags --refs "https://x-access-token:${G_TOKEN}@github.com/${REPO}.git" 'v*' | sed 's#.*refs/tags/##' | sort -V | tail -n 1)
+          if [ -z "$NEWEST" ]; then
+            echo "::error::Could not list the release tags."
+            exit 1
+          fi
+          if [ "$NEWEST" = "$TAG" ]; then
+            echo "newest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::$TAG is older than $NEWEST; deploy skipped."
+            echo "newest=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-and-deploy:
+    needs: check-tag
+    if: needs.check-tag.outputs.newest == 'true'
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: 'npm'
@@ -40,36 +75,58 @@ jobs:
 
       - name: Set Release Version
         id: version
-        # Using short commit SHA as version since there are no tags
+        # Releases are named by short commit SHA.
         run: echo "sha=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
 
-      - name: Upload Build Artifacts
-        uses: appleboy/scp-action@master
+      - name: Setup SSH
+        uses: webfactory/ssh-agent@v0.10.0
         with:
-          host: ${{ secrets.SSH_HOST }}
-          username: ${{ secrets.SSH_USER }}
-          port: ${{ secrets.SSH_PORT }}
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
-          # Uploading only the dist folder content
-          source: "dist"
-          strip_components: 1
-          target: "${{ secrets.REMOTE_SITE_ROOT }}/website/releases/${{ steps.version.outputs.sha }}"
+          ssh-private-key: ${{ secrets.SSH_PRIVATE_KEY }}
+
+      - name: Trust the server host key
+        env:
+          KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          # Pinned host key (secret SSH_KNOWN_HOSTS): ssh refuses any other server.
+          if [ -z "$KNOWN_HOSTS" ]; then
+            echo "::error::The SSH_KNOWN_HOSTS secret is empty."
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          printf '%s\n' "$KNOWN_HOSTS" >> ~/.ssh/known_hosts
+
+      - name: Upload Build Artifacts
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          REL_DIR: ${{ secrets.REMOTE_SITE_ROOT }}/website/releases/${{ steps.version.outputs.sha }}
+        run: |
+          # Contents of dist/ land directly in the release folder.
+          tar czf - -C dist . | ssh -o StrictHostKeyChecking=yes -p "$SSH_PORT" "$SSH_USER@$SSH_HOST" \
+            "mkdir -p '$REL_DIR' && tar xzf - -C '$REL_DIR'"
 
       - name: Server-side Atomic Swap
-        uses: appleboy/ssh-action@master
-        with:
-          host: ${{ secrets.SSH_HOST }}
-          username: ${{ secrets.SSH_USER }}
-          port: ${{ secrets.SSH_PORT }}
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
-          script: |
-            ROOT="${{ secrets.REMOTE_SITE_ROOT }}"
-            SHA="${{ steps.version.outputs.sha }}"
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          ROOT: ${{ secrets.REMOTE_SITE_ROOT }}
+          SHA: ${{ steps.version.outputs.sha }}
+        run: |
+          {
+            for name in ROOT SHA; do
+              printf "%s_B64='%s'\n" "$name" "$(printf '%s' "${!name}" | base64 -w 0)"
+            done
+            cat <<'REMOTE_SCRIPT'
+          main() {
+            ROOT="$(printf '%s' "$ROOT_B64" | base64 -d)"
+            SHA="$(printf '%s' "$SHA_B64" | base64 -d)"
             REL_DIR="$ROOT/website/releases/$SHA"
             TIMESTAMP=$(date +%Y%m%d%H%M%S)
 
             # Create Subdomain Symlinks
-            ln -sfn $ROOT/app/current $REL_DIR/app
+            ln -sfn "$ROOT/app/current" "$REL_DIR/app"
 
             # Transition Check: Backup physical directory if it exists
             if [ -d "$ROOT/public_html" ] && [ ! -L "$ROOT/public_html" ]; then
@@ -77,8 +134,13 @@ jobs:
             fi
 
             # Atomic Symlink Swap
-            ln -sfn $REL_DIR $ROOT/public_html_new
-            mv -fT $ROOT/public_html_new $ROOT/public_html
+            ln -sfn "$REL_DIR" "$ROOT/public_html_new"
+            mv -fT "$ROOT/public_html_new" "$ROOT/public_html"
 
             # Housekeeping: Keep last 3 releases
-            cd $ROOT/website/releases && ls -1dt * | tail -n +4 | xargs rm -rf
+            cd "$ROOT/website/releases" && ls -1dt * | tail -n +4 | xargs rm -rf
+          }
+
+          main
+          REMOTE_SCRIPT
+          } | ssh -o StrictHostKeyChecking=yes -p "$SSH_PORT" "$SSH_USER@$SSH_HOST" 'bash -s'

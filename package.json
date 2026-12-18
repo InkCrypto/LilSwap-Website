@@ -12,7 +12,9 @@
     "release:patch": "npm version patch",
     "release:minor": "npm version minor",
     "release:push": "git push origin main",
-    "release:deploy": "git push origin --tags"
+    "release:deploy": "git push origin --tags",
+    "deploy:patch": "npm run release:patch && npm run release:push && npm run release:deploy",
+    "deploy:minor": "npm run release:minor && npm run release:push && npm run release:deploy"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.2.1",
